@@ -84,8 +84,7 @@ UnityTestAI/
 ├── openrouter.models.json
 ├── package.json
 ├── webpack.config.js
-├── CHANGELOG.md
-└── LICENSE
+└── CHANGELOG.md
 ```
 
 ## Main components
@@ -212,10 +211,6 @@ The repository also does not redistribute the underlying commercial or locally h
 ## Changelog
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the version history.
-
-## License
-
-This project is distributed under the MIT License. See the `LICENSE` file for more information.
 
 ## Repository
 
