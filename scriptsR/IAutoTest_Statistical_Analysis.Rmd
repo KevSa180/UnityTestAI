@@ -1,0 +1,956 @@
+---
+title: "Análisis Experimental IAutoTest"
+author: "Marlen Treviño"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  archivo: "C:/PERSONAL/DOCTORADO/CURSOS/INVESTIGACION DIRIGIDA V/ARTICULO/data/datos.xlsx"        # ruta fija (file.choose() no funciona al hacer knit)
+  excluir_metodos_proyecto: true         # excluir métodos completos con error_proyecto
+---
+
+```{r setup, include=FALSE}
+setwd("C:/PERSONAL/DOCTORADO/CURSOS/INVESTIGACION DIRIGIDA V/ARTICULO/")
+
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+paquetes <- c("dplyr", "tidyr", "ggplot2", "readxl", "lme4", "lmerTest",
+              "emmeans", "ARTool", "car", "effectsize")
+faltan <- setdiff(paquetes, rownames(installed.packages()))
+if (length(faltan) > 0) stop("Instale antes: ", paste(faltan, collapse = ", "))
+invisible(lapply(paquetes, library, character.only = TRUE))
+has_blme <- requireNamespace("blme", quietly = TRUE)
+
+col_llm <- c(claude = "#1f77b4", chatgpt = "#2ca02c", ollama = "#ff0000")
+```
+
+# 1. Diseño
+
+Diseño factorial 3 × 2 en **bloques completos**: cada método-clase (bloque) se prueba con 3 LLM (`claude`, `chatgpt`, `ollama`) y 2 tipos de contexto (`full`, `optimizado`). El método es un efecto aleatorio, $u_k$:
+
+$$Y_{ijk} = \mu + \alpha_i + \beta_j + (\alpha\beta)_{ij} + u_k + \varepsilon_{ijk}$$
+
+Se analizan cuatro respuestas, porque el resultado depende primero de si la clase compila (si no compila, tasa de éxito y cobertura son 0 por construcción):
+
+| Pregunta | Variable | Análisis |
+|---|---|---|
+| ¿Compila? | `Compila01` | Proporciones con IC exactos + logística mixta |
+| ¿Qué tan correctos son los tests, en general? | Tasa de éxito (fallos = 0) | ART |
+| Cuando compila, ¿qué tan correctos? | Exitosos / Casos | Binomial mixta (solo `Compila == "Sí"`) |
+| ¿Cuánto código ejecutan? | Cobertura (fallos = 0) | ART |
+
+# 2. Carga y limpieza
+
+```{r carga}
+num <- function(x) {
+  x <- trimws(as.character(x))
+  x[x %in% c("", "NA", "N/A", "-", "—") | grepl("^#", x)] <- NA   # incluye #DIV/0!, #VALUE!
+  x <- gsub("%", "", x, fixed = TRUE)
+  x <- gsub(",", ".", x, fixed = TRUE)
+  suppressWarnings(as.numeric(x))
+}
+
+sino <- function(x) {
+  x <- tolower(trimws(chartr("íÍ", "iI", as.character(x))))
+  ifelse(x == "si", "Sí", ifelse(x == "no", "No", NA_character_))
+}
+
+nombres <- c("Fecha", "Observacion", "Metodo", "Contexto", "LLM", "Fine",
+             "Generada", "Casos", "Compila", "Exitosos", "TasaExito",
+             "Cobertura", "TRespuesta", "Tokens", "Modelo", "Observaciones",
+             "Estado")
+
+raw <- read_excel(params$archivo)
+stopifnot(ncol(raw) >= length(nombres))
+datos <- raw[, seq_along(nombres)]
+names(datos) <- nombres          # renombrado por posición: no depende de acentos ni espacios
+
+datos <- datos %>%
+  mutate(
+    across(c(Observacion, Fine, Casos, Exitosos, TasaExito, Cobertura), num),
+    Estado   = tolower(trimws(Estado)),
+    LLM      = factor(tolower(trimws(LLM)),      levels = c("claude", "chatgpt", "ollama")),
+    Contexto = factor(tolower(trimws(Contexto)), levels = c("full", "optimizado")),
+    Metodo   = factor(trimws(Metodo)),
+    Generada = sino(Generada),
+    Compila  = sino(Compila)
+  )
+
+datos %>% count(Estado)
+```
+
+## 2.1 Exclusiones (declaradas de antemano)
+
+- `pendiente`, `timeout` y `sin_mensaje`: aún sin resolver; se excluyen hasta reintentar o investigar. **Todas son de Ollama**, así que excluirlas lo favorece. Verifíquelo abajo.
+- `error_proyecto`: no atribuible al LLM. Para no desbalancear los bloques se excluye el **método completo**.
+
+```{r exclusiones}
+estados_excluir <- c("pendiente", "timeout", "sin_mensaje")
+
+excluidas <- datos %>% filter(Estado %in% estados_excluir | is.na(Estado))
+cat("Filas excluidas por estado:", nrow(excluidas), "\n")
+print(table(excluidas$LLM, excluidas$Estado, useNA = "ifany"))
+
+metodos_proyecto <- datos %>% filter(Estado == "error_proyecto") %>% pull(Metodo) %>% unique()
+cat("Métodos con error_proyecto:\n"); print(as.character(metodos_proyecto))
+
+datos_an <- datos %>% filter(!(Estado %in% estados_excluir), !is.na(Estado))
+if (params$excluir_metodos_proyecto) {
+  datos_an <- datos_an %>% filter(!(Metodo %in% metodos_proyecto))
+} else {
+  datos_an <- datos_an %>% filter(Estado != "error_proyecto")
+}
+datos_an <- droplevels(datos_an)
+```
+
+## 2.2 Variables derivadas
+
+```{r derivadas}
+datos_an <- datos_an %>%
+  mutate(
+    Compila01 = case_when(Compila == "Sí" ~ 1L,
+                          Compila == "No" ~ 0L,
+                          Estado == "no_compila" ~ 0L,       # p. ej. fallo de parseo sin código
+                          TRUE ~ NA_integer_),
+    Tasa = case_when(Compila01 == 0L ~ 0,
+                     !is.na(Casos) & Casos > 0 ~ 100 * Exitosos / Casos,
+                     !is.na(Casos) & Casos == 0 ~ 0,
+                     TRUE ~ NA_real_),
+    Cob  = ifelse(Compila01 == 0L, 0, Cobertura),
+    ObsF = factor(Observacion)
+  )
+
+# Validaciones
+stopifnot(nrow(datos_an %>% count(Metodo, LLM, Contexto) %>% filter(n > 1)) == 0)  # sin duplicados
+cat("Observaciones analizadas:", nrow(datos_an), "\n")
+print(table(datos_an$LLM, datos_an$Contexto))
+
+cat("\nFilas con Compila == Sí pero datos faltantes (revisar en Excel):\n")
+datos_an %>% filter(Compila01 == 1, is.na(Exitosos) | is.na(Casos) | is.na(Cobertura)) %>%
+  select(Observacion, Metodo, LLM, Contexto, Casos, Exitosos, Cobertura) %>% print()
+
+cat("\nIncoherencias a revisar (cobertura 0 con casos exitosos):\n")
+datos_an %>% filter(Compila01 == 1, Cobertura == 0, Exitosos > 0) %>%
+  select(Observacion, Metodo, LLM, Contexto, Exitosos, Cobertura) %>% print()
+
+cat("\nBloques (métodos) completos con las 6 celdas:",
+    sum(table(datos_an$Metodo) == 6), "de", nlevels(datos_an$Metodo), "\n")
+```
+
+```{r}
+cat("Total de filas:", nrow(datos), "\n")
+cat("Excluidas por estado:", nrow(excluidas), "\n")
+cat("  de ellas, en métodos con error_proyecto:",
+    sum(excluidas$Metodo %in% metodos_proyecto), "\n")
+cat("Filas de métodos con error_proyecto:",
+    sum(datos$Metodo %in% metodos_proyecto), "\n")
+cat("Excluidas por estado en métodos retenidos:",
+    sum(!(excluidas$Metodo %in% metodos_proyecto)), "\n")
+cat("Analizadas:", nrow(datos_an), "\n")
+
+excluidas %>%
+  mutate(metodo_eliminado = Metodo %in% metodos_proyecto) %>%
+  count(LLM, Estado, metodo_eliminado)
+```
+
+
+# 3. Descriptivos
+
+```{r descriptivos}
+datos_an %>%
+  group_by(LLM, Contexto) %>%
+  summarise(n = n(),
+            Compila_pct = 100 * mean(Compila01, na.rm = TRUE),
+            Tasa_media  = mean(Tasa, na.rm = TRUE),
+            Tasa_mediana = median(Tasa, na.rm = TRUE),
+            Cob_media   = mean(Cob, na.rm = TRUE),
+            Cob_mediana = median(Cob, na.rm = TRUE),
+            Cob_SD      = sd(Cob, na.rm = TRUE),
+            .groups = "drop")
+
+ggplot(datos_an, aes(x = LLM, y = Cob, fill = LLM)) +
+  geom_boxplot(alpha = 0.6, outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.5) +
+  facet_wrap(~ Contexto) +
+  scale_fill_manual(values = col_llm) +
+  labs(title = "Cobertura por LLM y contexto (fallos = 0)", y = "Cobertura (%)") +
+  theme_minimal()
+
+ggplot(datos_an, aes(x = Cob)) +
+  geom_histogram(binwidth = 10, fill = "#1f77b4", color = "black") +
+  labs(title = "Distribución de la cobertura (bimodal)", x = "Cobertura (%)", y = "Frecuencia") +
+  theme_minimal()
+```
+
+La distribución se concentra en 0 y ~100, por lo que no se usa ANOVA clásico.
+
+# 4. ¿Compila? (`Compila01`)
+
+## 4.1 Proporciones con IC exactos (Clopper-Pearson)
+
+
+```{r compila-prop}
+# 1. Calcular cobertura end-to-end
+# Las ejecuciones que no compilan reciben 0% de cobertura.
+# Los errores de proyecto o ejecuciones sin estado de compilación
+# permanecen como NA y no se incluyen en el análisis.
+
+datos_an <- datos_an %>%
+  mutate(
+    Cobertura_E2E = case_when(
+      Compila01 == 0 ~ 0,
+      Compila01 == 1 ~ Cobertura,
+      TRUE ~ NA_real_
+    )
+  )
+
+# 2. Verificar ejecuciones compilables sin cobertura registrada
+datos_an %>%
+  filter(Compila01 == 1, is.na(Cobertura)) %>%
+  select(LLM, Contexto, Metodo)
+
+# 3. Tabla por LLM y contexto
+tab_comp <- datos_an %>%
+  filter(!is.na(Compila01)) %>%
+  group_by(LLM, Contexto) %>%
+  summarise(
+    n = n(),
+    compilan = sum(Compila01),
+    n_cov = sum(!is.na(Cobertura_E2E)),
+    Mean_cov = ifelse(
+      n_cov == n,
+      mean(Cobertura_E2E),
+      NA_real_
+    ),
+    .groups = "drop"
+  ) %>%
+  rowwise() %>%
+  mutate(
+    prop = compilan / n,
+    IC_inf = binom.test(compilan, n)$conf.int[1],
+    IC_sup = binom.test(compilan, n)$conf.int[2]
+  ) %>%
+  ungroup()
+
+tab_comp
+
+# 4. Tabla agregada por LLM (ambos contextos)
+tab_llm <- datos_an %>%
+  filter(!is.na(Compila01)) %>%
+  group_by(LLM) %>%
+  summarise(
+    n = n(),
+    compilan = sum(Compila01),
+    n_cov = sum(!is.na(Cobertura_E2E)),
+    Mean_cov = ifelse(
+      n_cov == n,
+      mean(Cobertura_E2E),
+      NA_real_
+    ),
+    .groups = "drop"
+  ) %>%
+  rowwise() %>%
+  mutate(
+    prop = compilan / n,
+    IC_inf = binom.test(compilan, n)$conf.int[1],
+    IC_sup = binom.test(compilan, n)$conf.int[2]
+  ) %>%
+  ungroup()
+
+tab_llm
+
+# 5. Gráfico de proporción de compilación con IC del 95%
+ggplot(tab_comp, aes(x = LLM, y = prop, color = Contexto)) +
+  geom_pointrange(
+    aes(ymin = IC_inf, ymax = IC_sup),
+    position = position_dodge(width = 0.4)
+  ) +
+  scale_y_continuous(
+    labels = scales::percent,
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "Proporción de suites que compilan (IC 95% exacto)",
+    y = "Proporción",
+    x = "LLM",
+    color = "Contexto"
+  ) +
+  theme_minimal()
+```
+
+
+## 4.2 Regresión logística mixta
+
+Con separación casi perfecta (Ollama compila muy pocas veces) `glmer` suele dar coeficientes inestables; se usa `blme::bglmer` (penalizado) si está instalado. **Interprete los p-valores con cautela**; las proporciones con IC de 4.1 son la evidencia principal.
+
+```{r compila-glmer}
+d_c <- datos_an %>% filter(!is.na(Compila01))
+f_c <- Compila01 ~ LLM * Contexto + (1 | Metodo)
+
+m_comp <- tryCatch({
+  if (has_blme) blme::bglmer(f_c, data = d_c, family = binomial)
+  else glmer(f_c, data = d_c, family = binomial)
+}, error = function(e) { message("Modelo no ajustó: ", e$message); NULL })
+
+if (!is.null(m_comp)) {
+  print(summary(m_comp))
+  print(car::Anova(m_comp, type = 2))
+  print(emmeans(m_comp, pairwise ~ LLM, type = "response", adjust = "tukey")$contrasts)
+}
+```
+
+# 5. Tasa de éxito general (fallos = 0): ART
+
+```{r art-tasa}
+d_t <- datos_an %>% filter(!is.na(Tasa))
+m_art_t <- art(Tasa ~ LLM * Contexto + (1 | Metodo), data = d_t)
+anova(m_art_t)
+
+art.con(m_art_t, "LLM", adjust = "holm")
+art.con(m_art_t, "Contexto", adjust = "holm")
+art.con(m_art_t, "LLM:Contexto", adjust = "holm")
+```
+
+# 6. Cuando compila: Exitosos / Casos (binomial)
+
+Solo clases que compilan. Ollama probablemente tenga muy pocas o ninguna observación; el análisis compara los LLM con datos suficientes.
+
+```{r binomial}
+d_b <- datos_an %>%
+  filter(Compila01 == 1, !is.na(Exitosos), !is.na(Casos), Casos > 0) %>%
+  droplevels()
+
+print(table(d_b$LLM, d_b$Contexto))
+
+# Solo LLM con al menos 5 observaciones
+llm_ok <- names(which(table(d_b$LLM) >= 5))
+d_b <- d_b %>% filter(LLM %in% llm_ok) %>% droplevels()
+cat("LLM incluidos:", paste(llm_ok, collapse = ", "), "\n")
+
+# (1|ObsF) = efecto aleatorio por observación para sobredispersión
+m_bin <- tryCatch(
+  glmer(cbind(Exitosos, Casos - Exitosos) ~ LLM * Contexto + (1 | Metodo) + (1 | ObsF),
+        data = d_b, family = binomial,
+        control = glmerControl(optimizer = "bobyqa")),
+  error = function(e) { message("Falló el modelo con interacción: ", e$message); NULL })
+
+if (!is.null(m_bin)) {
+  print(summary(m_bin))
+  print(car::Anova(m_bin, type = 2))
+  print(emmeans(m_bin, pairwise ~ LLM | Contexto, type = "response", adjust = "tukey")$contrasts)
+}
+
+d_b %>%
+  group_by(LLM, Contexto) %>%
+  summarise(n = n(), casos = sum(Casos), exitosos = sum(Exitosos),
+            tasa_ponderada = 100 * sum(Exitosos) / sum(Casos), .groups = "drop")
+```
+
+Nota: clases con muchos casos (p. ej. 38 en `changeScene`) pesan más en el modelo binomial que en un promedio de porcentajes.
+
+# 7. Cobertura (fallos = 0): ART
+
+```{r art-cob}
+d_cob <- datos_an %>% filter(!is.na(Cob))
+m_art_c <- art(Cob ~ LLM * Contexto + (1 | Metodo), data = d_cob)
+anova(m_art_c)
+
+art.con(m_art_c, "LLM", adjust = "holm")
+art.con(m_art_c, "Contexto", adjust = "holm")
+art.con(m_art_c, "LLM:Contexto", adjust = "holm")
+```
+
+## 7.1 Cobertura condicionada a que compila (complemento)
+
+```{r art-cob-cond}
+d_cc <- datos_an %>% filter(Compila01 == 1, !is.na(Cobertura)) %>% droplevels()
+print(table(d_cc$LLM, d_cc$Contexto))
+
+llm_cc <- names(which(table(d_cc$LLM) >= 5))
+d_cc <- d_cc %>% filter(LLM %in% llm_cc) %>% droplevels()
+
+if (nlevels(d_cc$LLM) >= 2) {
+  m_art_cc <- art(Cobertura ~ LLM * Contexto + (1 | Metodo), data = d_cc)
+  print(anova(m_art_cc))
+} else {
+  cat("Solo un LLM con datos suficientes; no hay comparación posible.\n")
+}
+```
+
+# 8. Sensibilidad: prueba de Friedman por método
+
+Solo con bloques completos (métodos con las 6 combinaciones).
+
+```{r friedman}
+bloques <- datos_an %>%
+  filter(!is.na(Cob)) %>%
+  mutate(trat = interaction(LLM, Contexto)) %>%
+  select(Metodo, trat, Cob) %>%
+  pivot_wider(names_from = trat, values_from = Cob)
+
+completos <- bloques[complete.cases(bloques), ]
+cat("Métodos con bloque completo:", nrow(completos), "\n")
+
+if (nrow(completos) >= 5) {
+  friedman.test(as.matrix(completos[, -1]))
+}
+```
+
+# 9. Esfuerzo de corrección (`Fine`), descriptivo
+
+`Fine` es el número de iteraciones de corrección (máximo 5). No entra como covariable porque es un mediador. Un valor de 5 con `Compila == "No"` es un dato censurado: no compiló tras 5 intentos.
+
+```{r fine}
+datos_an %>%
+  filter(!is.na(Fine)) %>%
+  group_by(LLM, Contexto) %>%
+  summarise(n = n(),
+            primera_iter_pct = 100 * mean(Fine == 0),
+            mediana_iter = median(Fine),
+            compila_tras_correccion = sum(Compila01 == 1 & Fine > 0, na.rm = TRUE),
+            sin_compilar_en_5 = sum(Compila01 == 0 & Fine == 5, na.rm = TRUE),
+            .groups = "drop")
+```
+
+# 10. Amenazas a la validez (para el artículo)
+
+- El factor LLM mezcla familia, tamaño y si el modelo es abierto o cerrado (Claude Opus frente a 4o Mini y Qwen 7b).
+- Los fallos de infraestructura (timeouts) se reintentan y no se codifican como fallos del modelo.
+- Los métodos con error del proyecto se excluyen completos para conservar el balance.
+- Cobertura y tasa de éxito miden aspectos distintos; se reportan ambas.
+- Los modelos de cada LLM no son idénticos en todas las corridas (revisar filas con Haiku 4.5, 4o Nano o etiquetas de modelo erróneas).
+
+# 11. RQ1: ¿El LLM afecta la cobertura de código?
+
+Esta sección responde solo a la RQ1. Usa los datos ya limpiados en la sección 2 (`datos_an`), así que **hay que ejecutar antes las secciones 2.1 y 2.2**.
+
+**Redacción propuesta de la pregunta** (se divide en dos partes porque, si la clase no compila, la cobertura es 0 y eso mezcla "compilar" con "cubrir código"):
+
+> **RQ1.** How does the LLM used to generate unit tests affect the code coverage achieved by the generated test suites?
+>
+> - **RQ1a:** coverage per attempt, counting failed generations (class does not compile) as 0 %.
+> - **RQ1b:** coverage of the test suites that do compile.
+
+**Cómo está organizada la sección:**
+
+| Paso | Qué responde | Qué se usa |
+|---|---|---|
+| 11.1 | ¿Con qué datos trabajamos? | Una tabla de conteos |
+| 11.2 | ¿Cómo se ve la cobertura de cada LLM? | Resumen y gráfico |
+| 11.3 | ¿Hay diferencia entre los LLM? (**respuesta principal a RQ1a**) | Prueba de Friedman |
+| 11.4 | ¿Qué LLM difieren entre sí? | Wilcoxon por pares con ajuste de Holm |
+| 11.5 | ¿Se mantiene si se considera también el contexto? | ART |
+| 11.6 | ¿Cambia la conclusión si los timeouts cuentan como 0? | Análisis de sensibilidad |
+| 11.7 | ¿Y solo entre las clases que compilan? (**RQ1b**) | Resumen y Wilcoxon |
+
+## 11.1 Datos que se usan
+
+```{r rq1-datos}
+# La columna Cob (creada en la sección 2.2) ya trae la cobertura con esta regla:
+#   - si la clase NO compila -> Cob = 0   (no se cubrió nada)
+#   - si la clase compila    -> Cob = cobertura medida
+# Las filas con timeout o sin mensaje ya se excluyeron en la sección 2.1.
+rq1 <- datos_an %>%
+  filter(!is.na(Cob)) %>%     # quitamos filas que no tienen cobertura registrada
+  droplevels()
+
+# Cuántas ejecuciones hay por LLM (filas) y contexto (columnas)
+table(rq1$LLM, rq1$Contexto)
+
+# Cuántos métodos distintos hay (cada método es un "bloque" del experimento)
+cat("Métodos incluidos:", nlevels(rq1$Metodo), "\n")
+```
+
+## 11.2 ¿Cómo se ve la cobertura de cada LLM?
+
+```{r rq1-descriptivos}
+# Resumen por LLM. Todas las columnas están en porcentaje (%).
+resumen_llm <- rq1 %>%
+  group_by(LLM) %>%
+  summarise(
+    n           = n(),                    # número de ejecuciones
+    media       = mean(Cob),              # cobertura promedio
+    mediana     = median(Cob),            # cobertura "típica"
+    pct_con_0   = 100 * mean(Cob == 0),   # % de ejecuciones sin ninguna cobertura
+    pct_con_100 = 100 * mean(Cob == 100), # % de ejecuciones con cobertura total
+    .groups = "drop"
+  )
+resumen_llm
+
+# Gráfico: cada punto es una ejecución; la caja resume su distribución
+ggplot(rq1, aes(x = LLM, y = Cob, fill = LLM)) +
+  geom_boxplot(alpha = 0.6, outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.5) +
+  scale_fill_manual(values = col_llm) +
+  labs(title = "Cobertura por LLM (clases que no compilan = 0 %)",
+       x = "LLM", y = "Cobertura (%)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+**Cómo leerlo:** si `pct_con_0` es alto, el LLM falla muchas veces antes de llegar a medir cobertura. Si la media y la mediana son muy distintas, la cobertura se reparte en dos grupos (0 % o casi 100 %), como se vio en la sección 3.
+
+## 11.3 Prueba principal: ¿hay diferencia entre los LLM? (Friedman)
+
+La idea es sencilla: cada método se probó con los tres LLM, así que comparamos a los LLM **dentro de cada método**. Para tener un solo número por método y LLM, se promedian sus dos contextos. Después la prueba de Friedman pregunta: ¿algún LLM queda sistemáticamente por encima de los otros?
+
+```{r rq1-friedman}
+# Función auxiliar: construye una tabla con una fila por método y una columna por LLM
+# (cada celda es la cobertura promedio de ese método con ese LLM).
+matriz_por_metodo <- function(df) {
+  df %>%
+    group_by(Metodo, LLM) %>%
+    summarise(Cob = mean(Cob), .groups = "drop") %>%   # promedio de sus dos contextos
+    pivot_wider(names_from = LLM, values_from = Cob) %>%  # una columna por LLM
+    drop_na() %>%                                      # solo métodos con los 3 LLM
+    select(claude, chatgpt, ollama) %>%
+    as.matrix()
+}
+
+matriz <- matriz_por_metodo(rq1)
+cat("Métodos con datos de los tres LLM:", nrow(matriz), "\n")
+
+# Cobertura promedio de cada LLM sobre esos mismos métodos
+colMeans(matriz)
+
+# Prueba de Friedman. Hipótesis nula: los tres LLM logran la misma cobertura.
+friedman <- friedman.test(matriz)
+friedman
+
+# Tamaño del efecto: W de Kendall (va de 0 a 1)
+W <- unname(friedman$statistic) / (nrow(matriz) * (ncol(matriz) - 1))
+cat("W de Kendall:", round(W, 2), "\n")
+```
+
+**Cómo leerlo:**
+
+- Si el **p-valor es menor que 0,05**, hay evidencia de que el LLM afecta la cobertura.
+- **W de Kendall** indica qué tan grande es la diferencia: alrededor de 0,1 es pequeña, 0,3 mediana y 0,5 o más grande.
+
+## 11.4 ¿Qué LLM difieren entre sí? (comparaciones por pares)
+
+Solo tiene sentido mirar esta tabla si la prueba de Friedman salió significativa.
+
+```{r rq1-pares}
+# Las tres comparaciones posibles entre LLM
+comparaciones <- combn(c("claude", "chatgpt", "ollama"), 2, simplify = FALSE)
+
+tabla_pares <- do.call(rbind, lapply(comparaciones, function(par) {
+  a <- matriz[, par[1]]   # cobertura del primer LLM en cada método
+  b <- matriz[, par[2]]   # cobertura del segundo LLM en cada método
+  data.frame(
+    Comparacion    = paste(par[1], "vs", par[2]),
+    Dif_media_pp   = mean(a - b),    # diferencia promedio en puntos porcentuales
+    Gana_el_1      = sum(a > b),     # métodos donde el primero cubre más
+    Empates        = sum(a == b),
+    Gana_el_2      = sum(a < b),     # métodos donde el segundo cubre más
+    # Prueba de Wilcoxon pareada; si no se puede calcular, devuelve NA
+    p = tryCatch(wilcox.test(a, b, paired = TRUE, exact = FALSE)$p.value,
+                 error = function(e) NA_real_)
+  )
+}))
+
+# Al hacer tres comparaciones, se ajusta el p-valor (método de Holm)
+tabla_pares$p_Holm <- p.adjust(tabla_pares$p, method = "holm")
+tabla_pares
+```
+
+**Cómo leerlo:** use la columna `p_Holm` (no `p`). Si es menor que 0,05, esos dos LLM difieren. `Dif_media_pp` positiva significa que el **primer** LLM cubre más.
+
+## 11.5 ¿Se mantiene al considerar también el contexto? (ART)
+
+Este modelo agrega el tipo de contexto (`full` u `optimizado`) y tiene en cuenta que los resultados de un mismo método se parecen entre sí. Es el mismo análisis de la sección 7 y se repite aquí para dejar la RQ1 completa en un solo lugar.
+
+```{r rq1-art}
+# ART = ANOVA para datos que no son normales (trabaja con rangos).
+# (1 | Metodo) indica que cada método es un bloque.
+modelo_art <- art(Cob ~ LLM * Contexto + (1 | Metodo), data = rq1)
+
+# La fila "LLM" de esta tabla responde RQ1.
+# La fila "LLM:Contexto" dice si el efecto del LLM depende del contexto.
+anova(modelo_art)
+
+# Comparaciones entre LLM (ajuste de Holm)
+art.con(modelo_art, "LLM", adjust = "holm")
+```
+
+**Cómo leerlo:** en la tabla `anova`, mire la columna `Pr(>F)`. Si el valor de la fila `LLM` es menor que 0,05, el LLM afecta la cobertura aunque se considere el contexto.
+
+## 11.6 Sensibilidad: ¿y si los timeouts y los "sin mensaje" cuentan como 0?
+
+En el análisis principal esas ejecuciones se excluyeron porque no son un fallo del modelo (en su mayoría son de Ollama). Aquí se prueba el peor caso, contándolas como cobertura 0, para ver si la conclusión cambia.
+
+```{r rq1-sensibilidad}
+# Ejecuciones que se habían excluido (timeout y sin mensaje), con cobertura 0
+datos_peor <- datos %>%
+  filter(Estado %in% c("timeout", "sin_mensaje"),
+         Metodo %in% levels(datos_an$Metodo)) %>%   # solo los métodos que sí se analizan
+  mutate(Cob = 0)
+
+# Datos principales + estas ejecuciones
+datos_sens <- bind_rows(datos_an, datos_peor) %>%
+  filter(!is.na(Cob)) %>%
+  droplevels()
+
+# Misma prueba de Friedman que en 11.3, con los datos de peor caso
+matriz_peor <- matriz_por_metodo(datos_sens)
+cat("Métodos con datos de los tres LLM:", nrow(matriz_peor), "\n")
+colMeans(matriz_peor)
+friedman.test(matriz_peor)
+
+# Mismo modelo ART que en 11.5, con los datos de peor caso
+anova(art(Cob ~ LLM * Contexto + (1 | Metodo), data = datos_sens))
+```
+
+**Cómo leerlo:** si el p-valor sigue siendo menor que 0,05 en ambos análisis, la conclusión no depende de cómo se traten esas ejecuciones. Es lo que se espera, porque casi todas son de Ollama y su cobertura ya es muy baja.
+
+## 11.7 RQ1b: cobertura solo de las clases que compilan
+
+```{r rq1b}
+# Nos quedamos solo con las ejecuciones donde la clase de prueba compila.
+compilan <- rq1 %>% filter(Compila01 == 1)
+
+# Resumen por LLM. Fíjese en la columna n: con muy pocas ejecuciones
+# (por ejemplo, Ollama) no se puede comparar, solo describir.
+compilan %>%
+  group_by(LLM) %>%
+  summarise(n = n(), media = mean(Cob), mediana = median(Cob), .groups = "drop")
+
+# Comparación pareada Claude vs ChatGPT en las mismas tareas
+# (mismo método y mismo contexto, y las dos clases compilaron).
+pares_cc <- compilan %>%
+  filter(LLM %in% c("claude", "chatgpt")) %>%
+  select(Metodo, Contexto, LLM, Cob) %>%
+  pivot_wider(names_from = LLM, values_from = Cob) %>%
+  drop_na()
+
+if (all(c("claude", "chatgpt") %in% names(pares_cc)) && nrow(pares_cc) >= 5) {
+  cat("Tareas compartidas Claude/ChatGPT:", nrow(pares_cc), "\n")
+  cat("Diferencia mediana (Claude - ChatGPT):",
+      median(pares_cc$claude - pares_cc$chatgpt), "puntos porcentuales\n")
+  wilcox.test(pares_cc$claude, pares_cc$chatgpt, paired = TRUE, exact = FALSE)
+} else {
+  cat("No hay suficientes tareas compartidas para comparar.\n")
+}
+```
+
+**Cómo leerlo:** esta comparación responde "cuando el código funciona, ¿qué LLM cubre más?". Solo se compara a Claude con ChatGPT porque Ollama casi nunca compila.
+
+## 11.8 Cómo redactar la respuesta a RQ1
+
+Complete los valores con sus resultados:
+
+> *"The LLM had a [significant / non-significant] effect on code coverage (Friedman χ²(2) = ___, p = ___, Kendall's W = ___). Pairwise comparisons (Wilcoxon signed-rank, Holm-adjusted) showed that ___ achieved higher coverage than ___ (p = ___). The result was [unchanged / changed] when timeouts were counted as 0 %. Among the suites that compile, ___."*
+
+**Recuerde mencionar:**
+
+- El factor LLM mezcla familia, tamaño y modelo abierto o cerrado (ver sección 10), así que el resultado describe estas tres configuraciones concretas.
+- Hay una sola observación por método, LLM y contexto, por lo que "significativo" se refiere a estos métodos y no a todos los métodos posibles.
+
+# 12. RQ4: costo-efectividad
+
+> **RQ4.** What is the cost-effectiveness (coverage per token, per minute, and per model call) of each combination?
+
+Idea: ¿cuánta cobertura se obtiene por cada unidad de recurso gastada? Se calcula para cada combinación de LLM y contexto.
+
+**Supuestos (confirmar antes de interpretar):**
+
+- `Tiempo de respuesta` es **acumulado** (incluye las reparaciones). Confirmado.
+- `Número de tokens` registra **solo el gasto de la ejecución inicial** (no incluye las reparaciones). Confirmado. Por eso la cobertura por token mide la eficiencia de la generación inicial, mientras que tiempo y llamadas sí incluyen las reparaciones. No mezcle las tres medidas como si midieran el mismo costo.
+- Una **llamada al modelo** es la generación inicial más una por cada iteración de corrección: `Llamadas = 1 + Fine`. *Por confirmar.* Si el prototipo hace otras llamadas (por ejemplo, reintentos por JSON inválido), ajuste la línea marcada abajo.
+- Los tokens **no son comparables entre proveedores** (cada uno usa su propio tokenizador y Ollama es local). Los tokens sirven para comparar contextos dentro de un mismo LLM; entre LLM, interprételos con cuidado.
+- Las clases que no compilan **cuentan con cobertura 0 y su costo completo**, porque el gasto ocurrió.
+- Las ejecuciones sin tokens ni tiempo (timeouts, sin mensaje) no se pueden usar aquí.
+
+## 12.1 Preparar los datos de costo
+
+```{r rq4-datos}
+# En el Excel, el tiempo y los tokens vienen como texto ("2m 38s", "88.4k").
+# Estas funciones los convierten a número. Si no se puede, devuelven NA.
+a_segundos <- function(x) {
+  x <- tolower(gsub(",", ".", trimws(as.character(x)), fixed = TRUE))
+  x[x %in% c("", "-", "na")] <- NA
+  x <- gsub("^(\\d+)\\s+(\\d+)s$", "\\1m \\2s", x)   # corrige "15 47s" -> "15m 47s"
+  minutos  <- suppressWarnings(as.numeric(sub("^\\s*([0-9.]+)\\s*m.*$", "\\1", x)))
+  segundos <- suppressWarnings(as.numeric(
+    sub("^(?:.*?m)?\\s*([0-9.]+)\\s*s\\s*$", "\\1", x, perl = TRUE)))
+  total <- ifelse(grepl("m", x), minutos, 0) * 60 + ifelse(grepl("s", x), segundos, 0)
+  ifelse(is.na(x), NA_real_, total)
+}
+
+a_tokens <- function(x) {
+  x <- tolower(gsub(",", ".", trimws(as.character(x)), fixed = TRUE))
+  x[x %in% c("", "-", "na")] <- NA
+  suppressWarnings(as.numeric(sub("k$", "", x))) * ifelse(grepl("k$", x), 1000, 1)
+}
+
+costo <- datos_an %>%
+  mutate(
+    Tokens_n = a_tokens(Tokens),
+    Minutos  = a_segundos(TRespuesta) / 60,
+    Llamadas = 1 + Fine            # <- SUPUESTO: 1 generación + 1 por cada corrección
+  ) %>%
+  filter(!is.na(Cob), !is.na(Tokens_n), !is.na(Minutos), !is.na(Llamadas)) %>%
+  droplevels()
+
+# Cuántas ejecuciones quedan por LLM y contexto
+table(costo$LLM, costo$Contexto)
+
+# Revisión rápida: valores de tiempo o tokens que no se pudieron convertir
+datos_an %>%
+  mutate(Tokens_n = a_tokens(Tokens), Minutos = a_segundos(TRespuesta) / 60) %>%
+  filter(Compila01 == 1 | Estado == "no_compila", is.na(Tokens_n) | is.na(Minutos)) %>%
+  select(Observacion, Metodo, LLM, Contexto, Tokens, TRespuesta)
+```
+
+## 12.2 Cobertura por unidad de recurso
+
+Se usa la **razón de totales**: cobertura sumada dividida entre el recurso sumado. Es más estable que promediar razones por ejecución, porque los recursos varían mucho entre ejecuciones.
+
+```{r rq4-razones}
+# Función: calcula las tres razones para cada LLM y contexto.
+#   cob_100k_tokens: puntos porcentuales de cobertura por cada 100 mil tokens
+#                    (tokens de la ejecución inicial, sin reparaciones)
+#   cob_minuto     : puntos porcentuales de cobertura por minuto
+#   cob_llamada    : puntos porcentuales de cobertura por llamada al modelo
+razones <- function(df) {
+  df %>%
+    group_by(LLM, Contexto) %>%
+    summarise(
+      n               = n(),
+      cob_100k_tokens = 100000 * sum(Cob) / sum(Tokens_n),
+      cob_minuto      = sum(Cob) / sum(Minutos),
+      cob_llamada     = sum(Cob) / sum(Llamadas),
+      .groups = "drop"
+    )
+}
+
+tabla_costo <- razones(costo)
+tabla_costo
+```
+
+**Cómo leerlo:** un valor más alto significa más cobertura por cada unidad gastada. Una combinación con muchos fallos tiene valores bajos aunque sus ejecuciones exitosas sean eficientes.
+
+## 12.3 Intervalos de confianza (bootstrap por método)
+
+Se remuestrean **métodos completos** (no ejecuciones), para respetar que cada método se probó con todas las combinaciones.
+
+```{r rq4-bootstrap}
+set.seed(2026)                                  # para que el resultado sea reproducible
+por_metodo <- split(costo, costo$Metodo)        # una tabla por método
+B <- 2000                                       # número de remuestreos
+
+boot <- bind_rows(lapply(seq_len(B), function(b) {
+  muestra <- sample(names(por_metodo), replace = TRUE)   # elige métodos con reemplazo
+  razones(bind_rows(por_metodo[muestra]))
+}))
+
+# Intervalo de 95 % (percentiles 2,5 y 97,5)
+ic_costo <- boot %>%
+  group_by(LLM, Contexto) %>%
+  summarise(
+    tok_inf = quantile(cob_100k_tokens, 0.025, na.rm = TRUE),
+    tok_sup = quantile(cob_100k_tokens, 0.975, na.rm = TRUE),
+    min_inf = quantile(cob_minuto,      0.025, na.rm = TRUE),
+    min_sup = quantile(cob_minuto,      0.975, na.rm = TRUE),
+    llam_inf = quantile(cob_llamada,    0.025, na.rm = TRUE),
+    llam_sup = quantile(cob_llamada,    0.975, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+resultado_costo <- left_join(tabla_costo, ic_costo, by = c("LLM", "Contexto"))
+resultado_costo
+
+# Gráfico: cobertura por 100 mil tokens, con su intervalo
+ggplot(resultado_costo, aes(x = LLM, y = cob_100k_tokens, color = Contexto)) +
+  geom_pointrange(aes(ymin = tok_inf, ymax = tok_sup),
+                  position = position_dodge(width = 0.4)) +
+  labs(title = "Cobertura por 100 mil tokens (IC 95 % bootstrap)",
+       x = "LLM", y = "Puntos porcentuales por 100k tokens") +
+  theme_minimal()
+```
+
+**Cómo leerlo:** si dos intervalos no se traslapan, la diferencia es probablemente real. Con solo 27 métodos los intervalos serán anchos; es normal.
+
+## 12.4 Prueba formal entre LLM (Friedman sobre la razón de cada método)
+
+```{r rq4-friedman}
+# Una razón por método y LLM (contextos juntos), y Friedman sobre las tres columnas.
+razon_metodo <- function(df, num, den) {
+  df %>%
+    group_by(Metodo, LLM) %>%
+    summarise(r = sum({{ num }}) / sum({{ den }}), .groups = "drop") %>%
+    pivot_wider(names_from = LLM, values_from = r) %>%
+    drop_na() %>%                               # solo métodos con los 3 LLM
+    select(claude, chatgpt, ollama) %>%
+    as.matrix()
+}
+
+for (medida in list(c("Tokens_n", "por token"), c("Minutos", "por minuto"),
+                    c("Llamadas", "por llamada"))) {
+  m <- razon_metodo(costo, Cob, !!sym(medida[1]))
+  cat("\n---- Cobertura", medida[2], "(", nrow(m), "métodos con los 3 LLM ) ----\n")
+  print(colMeans(m))
+  print(friedman.test(m))
+}
+```
+
+## 12.5 Costo por clase que compila
+
+```{r rq4-por-exito}
+# Complemento: ¿cuánto cuesta, en promedio, obtener una clase de prueba que compila?
+costo %>%
+  group_by(LLM, Contexto) %>%
+  summarise(
+    clases_compiladas   = sum(Compila01 == 1, na.rm = TRUE),
+    tokens_iniciales_por_compilada = sum(Tokens_n) / clases_compiladas,  # sin reparaciones
+    minutos_por_compilada = sum(Minutos)  / clases_compiladas,
+    llamadas_por_compilada = sum(Llamadas) / clases_compiladas,
+    .groups = "drop"
+  )
+```
+
+**Cómo leerlo:** `Inf` significa que no se obtuvo ninguna clase compilada, aunque se gastaron recursos. Es un resultado válido y conviene reportarlo así.
+
+# 13. RQ5: recuperación por el ciclo de reparación
+
+> **RQ5.** What are the main causes of failure in the generated tests, and how much does the repair loop recover?
+
+Como no se conservaron los logs del compilador, **no se analiza por qué fallan** las clases, sino **si el ciclo de reparación logró rescatarlas**. Se recomienda ajustar la redacción de la pregunta: *"How much does the repair loop recover?"*.
+
+**Definiciones:**
+
+- Se usan las ejecuciones con un **número de iteraciones de corrección registrado** (`Fine`).
+- Una clase **compila al primer intento** si compila con `Fine = 0`.
+- Una clase está **recuperada** si compila después de 1 a 5 iteraciones.
+- La **tasa de recuperación** es: recuperadas / clases que no compilaron al primer intento (con intervalo exacto de 95 %).
+
+## 13.1 Datos que se usan
+
+```{r rq5-datos}
+rep_df <- datos_an %>%
+  filter(!is.na(Fine), !is.na(Compila01)) %>%     # solo con iteraciones registradas
+  mutate(
+    ok_1er     = Compila01 == 1 & Fine == 0,      # compiló sin necesidad de reparar
+    fallo_1er  = !ok_1er,                         # no compiló al primer intento
+    recuperada = Compila01 == 1 & Fine >= 1       # compiló tras 1 a 5 reparaciones
+  )
+
+# Ejecuciones por LLM (compárelas con la n que reporta el artículo)
+table(rep_df$LLM)
+```
+
+## 13.2 Compilación al primer intento, final y tasa de recuperación
+
+```{r rq5-tabla}
+# Intervalo exacto (Clopper-Pearson) en porcentaje; si no hay denominador, NA.
+ic_exacto <- function(x, n) {
+  if (n > 0) 100 * binom.test(x, n)$conf.int else c(NA_real_, NA_real_)
+}
+
+tabla_rep <- rep_df %>%
+  group_by(LLM) %>%
+  summarise(
+    n            = n(),
+    compilan_1er = sum(ok_1er),        # compilaron al primer intento
+    fallan_1er   = sum(fallo_1er),     # no compilaron al primer intento
+    recuperadas  = sum(recuperada),    # rescatadas por la reparación
+    .groups = "drop"
+  ) %>%
+  mutate(
+    pct_primer_intento = 100 * compilan_1er / n,
+    pct_final          = 100 * (compilan_1er + recuperadas) / n,
+    ganancia_pp        = pct_final - pct_primer_intento,   # lo que aporta la reparación
+    tasa_recuperacion  = ifelse(fallan_1er > 0, 100 * recuperadas / fallan_1er, NA_real_),
+    IC_inf = mapply(function(x, n) ic_exacto(x, n)[1], recuperadas, fallan_1er),
+    IC_sup = mapply(function(x, n) ic_exacto(x, n)[2], recuperadas, fallan_1er)
+  )
+tabla_rep
+```
+
+**Cómo leerlo:** `ganancia_pp` es cuántos puntos porcentuales sube la compilación gracias a la reparación. `tasa_recuperacion` es la proporción de las clases que fallaron al inicio y terminaron compilando. Si el intervalo es ancho, es porque pocas clases necesitaron reparación (por ejemplo, en Claude).
+
+## 13.3 ¿Difiere la tasa de recuperación entre LLM?
+
+```{r rq5-fisher}
+# Tabla de conteos SOLO con las clases que no compilaron al primer intento:
+# filas = LLM, columnas = recuperada (no / sí)
+no_1er <- rep_df %>% filter(fallo_1er)
+tab_rec <- table(no_1er$LLM, factor(no_1er$recuperada, levels = c(FALSE, TRUE),
+                                    labels = c("no_recuperada", "recuperada")))
+tab_rec
+
+# Prueba global (exacta de Fisher): hipótesis nula = la tasa es igual en los tres LLM
+fisher.test(tab_rec)
+
+# Comparaciones por pares, con ajuste de Holm para las tres comparaciones
+pares <- combn(rownames(tab_rec), 2, simplify = FALSE)
+tabla_pares <- do.call(rbind, lapply(pares, function(p) {
+  data.frame(
+    Comparacion = paste(p, collapse = " vs "),
+    p = tryCatch(fisher.test(tab_rec[p, ])$p.value, error = function(e) NA_real_)
+  )
+}))
+tabla_pares$p_Holm <- p.adjust(tabla_pares$p, method = "holm")
+tabla_pares
+```
+
+**Cómo leerlo:** use `p_Holm` (no `p`) para las comparaciones por pares. Si es menor que 0,05, los dos LLM difieren en su capacidad de recuperación.
+
+## 13.4 ¿Cuántas iteraciones necesitaron las clases recuperadas?
+
+```{r rq5-iteraciones}
+rep_df %>%
+  filter(recuperada) %>%
+  group_by(LLM) %>%
+  summarise(
+    recuperadas        = n(),
+    mediana_iter       = median(Fine),
+    minimo             = min(Fine),
+    maximo             = max(Fine),
+    en_quinta_iter     = sum(Fine == 5),   # recuperadas justo en el límite
+    .groups = "drop"
+  )
+```
+
+**Cómo leerlo:** `en_quinta_iter` cuenta las clases que compilaron justo en la quinta y última iteración. Si hay varias, el tope de cinco pudo **truncar** recuperaciones que habrían ocurrido con más intentos, y conviene decirlo en el artículo.
+
+## 13.5 Efecto del contexto sobre la compilación al primer intento
+
+```{r rq5-contexto}
+# Resumen por LLM y contexto
+rep_df %>%
+  group_by(LLM, Contexto) %>%
+  summarise(
+    n                  = n(),
+    compilan_1er       = sum(ok_1er),
+    pct_primer_intento = 100 * mean(ok_1er),
+    pct_final          = 100 * mean(Compila01 == 1),
+    .groups = "drop"
+  )
+
+# Solo se prueba el contexto en los LLM con suficientes clases compiladas al primer
+# intento. En los demás, casi no hay compilaciones y la prueba no tendría sentido.
+min_ok_1er <- 10
+
+for (llm in levels(rep_df$LLM)) {
+  d <- rep_df %>% filter(LLM == llm)
+  if (sum(d$ok_1er) >= min_ok_1er) {
+    # columnas: compila (TRUE) primero, para que OR > 1 signifique "más probable con full"
+    tab <- table(d$Contexto, factor(d$ok_1er, levels = c(TRUE, FALSE)))
+    cat("\n----", llm, ": contexto vs compilación al primer intento ----\n")
+    print(tab)
+    print(tryCatch(fisher.test(tab), error = function(e) "No se pudo calcular"))
+  } else {
+    cat("\n----", llm, ": solo", sum(d$ok_1er),
+        "compilaciones al primer intento; no se prueba el contexto ----\n")
+  }
+}
+```
+
+**Cómo leerlo:** `OR` (odds ratio) mayor que 1 significa que compilar al primer intento es más probable con el contexto `full`. Si el intervalo incluye el 1, la diferencia no es significativa, pero un intervalo ancho tampoco descarta un efecto en cualquier dirección.
+
+## 13.6 Limitación
+
+Solo se registró la **cobertura final**, no la del primer intento. Por eso se puede medir cuántas clases rescata el ciclo de reparación, pero **no cuánta cobertura añade**. Si interesa responderlo, registre también la cobertura del primer intento en las próximas ejecuciones.
