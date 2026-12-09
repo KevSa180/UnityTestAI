@@ -1,8 +1,25 @@
+# Node / extensión
 out
 dist
 node_modules
 .vscode-test/
 *.vsix
 package-lock.json
+
+# Claves
 .env
+
+# Mac
 .DS_Store
+__MACOSX/
+
+# R / RStudio
+.RData
+.Rhistory
+.Rproj.user/
+*.Rproj
+renv/library/
+renv/staging/
+
+# Archivo del ZIP (su contenido ya va en el README)
+README_replication_package.md
